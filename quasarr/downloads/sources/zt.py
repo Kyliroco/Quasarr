@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 import requests
 from bs4 import BeautifulSoup
 
-from quasarr.downloads.sources.zt_comment import is_definitely_dead, report_dead_release
+from quasarr.downloads.sources.zt_comment import RAPIDGATOR_REMOVED, TURBOBIT_REMOVED, is_definitely_dead, report_dead_release
 from quasarr.providers.log import info, debug, warning, error, log_event
 
 hostname = "zt"
@@ -212,6 +212,27 @@ def get_zt_download_links(shared_state, url, mirror, title):
 
 DEFAULT_TIMEOUT = 15
 
+# Depuis que Turbobit est une application JavaScript, sa page est la même que le
+# fichier existe ou non : seul son vérificateur public le dit.
+TURBOBIT_CHECKER = "https://turbobit.net/linkchecker/csv"
+TURBOBIT_DOMAINS = {"turbobit.net", "trbt.cc", "torbobit.net"}
+
+
+def _turbobit_status(url, session, timeout):
+    """True si le fichier existe, False s'il a disparu, None si on ne sait pas."""
+    try:
+        response = session.post(
+            TURBOBIT_CHECKER, data={"links_to_check": url}, timeout=timeout)
+    except requests.RequestException:
+        return None
+    if response.status_code != 200:
+        return None
+    # Réponse attendue : « <lien>, 1 » ou « <lien>, 0 ».
+    link, _, status = response.text.strip().rpartition(",")
+    if link.strip() != url:
+        return None
+    return {"1": True, "0": False}.get(status.strip())
+
 def is_link_alive(url, session=None, timeout=DEFAULT_TIMEOUT, max_head_size=1024):
     """
     Teste si une URL de fichier est "vivante".
@@ -224,6 +245,13 @@ def is_link_alive(url, session=None, timeout=DEFAULT_TIMEOUT, max_head_size=1024
     })
 
     info = {"status_code": None, "reason": None, "content_type": None, "content_length": None, "note": None}
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    if host in TURBOBIT_DOMAINS:
+        exists = _turbobit_status(url, s, timeout)
+        if exists is not None:
+            info["note"] = "turbobit checker OK" if exists else TURBOBIT_REMOVED
+            return exists, info
+
     try:
         # 1) quick HEAD
         resp = s.head(url, allow_redirects=False, timeout=timeout)
@@ -255,6 +283,11 @@ def is_link_alive(url, session=None, timeout=DEFAULT_TIMEOUT, max_head_size=1024
             if hostname_base != hostname_redirection:
                 return is_link_alive(resp.headers["Location"])
             info["note"] = "Redirection pas normal"
+            # Rapidgator renvoie un fichier supprimé vers sa page d'abonnement
+            # au lieu d'un 404 (un fichier présent répond 200).
+            if (hostname_base.endswith("rapidgator.net")
+                    and parsed.path == "/article/premium"):
+                info["note"] = RAPIDGATOR_REMOVED
             return False,info
         else:
             # other 3xx / 4xx / 5xx -> try GET for safety

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from quasarr.downloads.sources import zt_comment
+from quasarr.downloads.sources.zt import is_link_alive
 from quasarr.search.sources.zt import _attach_page_fragment
 
 DEAD_URL = "https://dl-protect.link/aaa?fn=x#page=film:55408"
@@ -166,6 +167,36 @@ def test_messages_take_turns(database):
     sent = session.post.call_args_list[1].kwargs["data"]["commentaire"]
     assert sent == zt_comment.MESSAGES[1].format(
         hosts="Rapidgator, Turbobit", cible="de cette version")
+
+
+@pytest.mark.parametrize("status, location, expected", [
+    (302, "https://rapidgator.net/article/premium", True),
+    (302, "https://rapidgator.net/auth/login", False),
+])
+def test_rapidgator_removed_file_redirects_to_premium(status, location, expected):
+    session = MagicMock()
+    session.head.return_value = SimpleNamespace(
+        status_code=status, reason="Found", headers={"Location": location})
+
+    alive, alive_info = is_link_alive("https://rapidgator.net/file/abc", session=session)
+
+    assert alive is False
+    assert zt_comment.is_definitely_dead(alive_info) is expected
+
+
+@pytest.mark.parametrize("answer, alive, certain", [
+    ("https://trbt.cc/abc.html, 1\n", True, False),
+    ("https://trbt.cc/abc.html, 0\n", False, True),
+])
+def test_turbobit_is_asked_through_its_link_checker(answer, alive, certain):
+    session = MagicMock()
+    session.post.return_value = SimpleNamespace(status_code=200, text=answer)
+
+    result, alive_info = is_link_alive("https://trbt.cc/abc.html", session=session)
+
+    assert result is alive
+    assert zt_comment.is_definitely_dead(alive_info) is certain
+    session.head.assert_not_called()
 
 
 def test_disabled_without_credentials(monkeypatch):
