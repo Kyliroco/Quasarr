@@ -121,6 +121,18 @@ def _blocklisted_ids(kind, id_field):
     return blocked
 
 
+def get_blocklist_messages(kind):
+    """Messages d'échec de toute la blocklist de 'Radarr' ou 'Sonarr'."""
+    messages, page = [], 1
+    while True:
+        payload = _get(kind, 'blocklist', {'page': page, 'pageSize': PAGE_SIZE})
+        records = payload.get('records', [])
+        messages.extend(record.get('message') or '' for record in records)
+        if not records or len(messages) >= payload.get('totalRecords', 0):
+            return messages
+        page += 1
+
+
 def get_missing_movies():
     """Films voulus par Radarr, sans fichier et hors blocklist."""
     movies = _get('Radarr', 'movie')
