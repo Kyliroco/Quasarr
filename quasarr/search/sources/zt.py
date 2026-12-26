@@ -1039,6 +1039,21 @@ def _attach_episode_fragment(url, episode):
     return urlunparse(parsed._replace(fragment=updated_fragment))
 
 
+def _attach_page_fragment(url, page_url):
+    """Note la fiche d'origine sur le lien, pour pouvoir y signaler des liens morts."""
+    page = parse_qs(urlparse(page_url or "").query)
+    category = page.get("p", [""])[0]
+    item_id = page.get("id", [""])[0].split("-")[0]
+    if category not in ("film", "serie") or not item_id.isdigit():
+        return url
+
+    parsed = urlparse(url)
+    fragments = [frag for frag in parsed.fragment.split("&")
+                 if frag and not frag.startswith("page=")]
+    fragments.append(f"page={category}:{item_id}")
+    return urlunparse(parsed._replace(fragment="&".join(fragments)))
+
+
 def _parse_results(shared_state,
                    soup,
                    base_url,
@@ -1439,12 +1454,12 @@ def _parse_results(shared_state,
                 _ajouter_variante(title_source, alternate_year)
             if annee_corroboree:
                 _ajouter_variante(title_source, annee_corroboree)
-            for source in (sans_numero, sans_franchise):
-                if not source:
+            for variante in (sans_numero, sans_franchise):
+                if not variante:
                     continue
                 for annee in (release_year, alternate_year, annee_corroboree):
                     if annee:
-                        _ajouter_variante(source, annee)
+                        _ajouter_variante(variante, annee)
 
             stripped_title_source = _strip_parenthetical_content(title_source)
             stripped_final_title_base = None
@@ -1557,8 +1572,9 @@ def _parse_results(shared_state,
                             entry_episode_for_title,
                         )
 
-                entry_payload_source = _attach_episode_fragment(
-                    entry_url, entry_episode_for_payload
+                entry_payload_source = _attach_page_fragment(
+                    _attach_episode_fragment(entry_url, entry_episode_for_payload),
+                    source,
                 )
                 entry_mirror = entry_host or mirror
                 if entry_mirror is None:

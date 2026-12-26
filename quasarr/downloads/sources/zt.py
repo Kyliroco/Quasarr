@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 import requests
 from bs4 import BeautifulSoup
 
+from quasarr.downloads.sources.zt_comment import is_definitely_dead, report_dead_release
 from quasarr.providers.log import info, debug, warning, error, log_event
 
 hostname = "zt"
@@ -201,6 +202,8 @@ def get_zt_download_links(shared_state, url, mirror, title):
                   final_url=final_url,
                   status_code=alive_info.get("status_code"),
                   note=alive_info.get("note"))
+        if is_definitely_dead(alive_info):
+            report_dead_release(shared_state, url, title)
         return []
 
     log_event("download_resolved", source="zt-dl", level="INFO",
