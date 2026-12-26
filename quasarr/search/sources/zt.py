@@ -26,6 +26,7 @@ from quasarr.providers.log import info, debug, warning, error, log_event
 
 from quasarr.providers.shared_state import (
     normalize_localized_season_episode_tags,
+    sanitize_string,
     site_film_ordinal_tail,
     strip_site_film_ordinal,
 )
@@ -278,6 +279,65 @@ def _extract_year_from_highlight(soup):
     if matches:
         return matches[-1]
     return ""
+
+
+_VIDEO_FILENAME = re.compile(r"(?i)[^\s<>()]+\.(?:mkv|mp4|avi)\b")
+_FILENAME_RESOLUTION = re.compile(r"(?i)(?<![a-z0-9])(2160p|1080p|720p)(?![a-z0-9])")
+_FILENAME_SOURCE = re.compile(
+    r"(?i)(?<![a-z0-9])(web-?dl|web-?rip|web|blu-?ray|bdrip|hdlight|hdtv|dvdrip)(?![a-z0-9])"
+)
+
+
+def _quality_from_filename(filename, known_tokens):
+    """Source et résolution lues dans le nom du fichier, faute de mieux.
+
+    Certaines fiches n'affichent que la langue (« Qualité FRENCH ») : Radarr
+    classait alors la release en qualité « Unknown » et la refusait. Ne renvoie
+    rien si la fiche annonce déjà une source ou une résolution.
+    """
+    known = " ".join(str(token) for token in known_tokens if token)
+    if not filename or _FILENAME_RESOLUTION.search(known) or _FILENAME_SOURCE.search(known):
+        return []
+
+    matches = (_FILENAME_SOURCE.search(filename), _FILENAME_RESOLUTION.search(filename))
+    return [match.group(1) for match in matches if match]
+
+
+_SEQUEL_BEFORE_SUBTITLE = re.compile(r"^(.*?\S)\s+\d{1,2}\s*:\s*(.+)$")
+_FRANCHISE_FILM_NUMBER = re.compile(
+    r"(?i)^(.+?)\s*[,:\-–—]\s*(?:film|movie)\s*(\d{1,2})(?!\d)"
+)
+
+
+def _renamed_film_match(raw_title, known_titles):
+    """Titre connu du film que le site désigne autrement, ou None.
+
+    Deux écarts seulement sont admis :
+    - le site omet le numéro de suite devant un sous-titre (« L'Âge de glace :
+      La dérive des continents » pour « L'Âge de glace 4 : ... ») ;
+    - même franchise et même numéro de film, sous-titre traduit autrement
+      (« One Piece - Film 8 : Episode of Alabasta »).
+
+    Ce n'est qu'un candidat : l'appelant doit confirmer année et réalisateur
+    sur la fiche, les numéros du site ne suivant pas toujours ceux de TMDB.
+    """
+    listed = sanitize_string(raw_title or "")
+    listed_number = _FRANCHISE_FILM_NUMBER.match(raw_title or "")
+
+    for known in known_titles:
+        sequel = _SEQUEL_BEFORE_SUBTITLE.match(known)
+        if sequel and listed == sanitize_string(f"{sequel.group(1)} : {sequel.group(2)}"):
+            return known
+
+        number = _FRANCHISE_FILM_NUMBER.match(known)
+        if (
+            number and listed_number
+            and int(number.group(2)) == int(listed_number.group(2))
+            and sanitize_string(number.group(1)) == sanitize_string(listed_number.group(1))
+        ):
+            return known
+
+    return None
 
 
 def _extract_production_year(text):
@@ -590,6 +650,9 @@ def _fetch_detail_metadata(shared_state, source_url, headers, current_host):
         if title:
             detail_title = title
         identity.update(_extract_identity(text))
+        filename = _VIDEO_FILENAME.search(text)
+        if filename:
+            identity["filename"] = filename.group(0)
     except Exception as exc:
         debug(f"{hostname.upper()} failed to parse detail page {response.url}: {exc}")
 
@@ -1000,6 +1063,11 @@ def _parse_results(shared_state,
 
     metadata_cache = {}
 
+    def _renamed_candidate(raw_title):
+        if not imdb_id or headers is None or "radarr" not in request_lower:
+            return None
+        return _renamed_film_match(raw_title, _known_titles(shared_state, imdb_id))
+
     try:
         requested_season_num = int(season) if season is not None else None
     except (TypeError, ValueError):
@@ -1038,12 +1106,13 @@ def _parse_results(shared_state,
                 if not valid:
                     # Sonarr : un titre valide au niveau saison peut nécessiter
                     # la page de détail pour confirmer l'épisode.
-                    if not (request_is_sonarr and season is not None and episode is not None):
-                        continue
-                    season_only_valid, _ = shared_state.is_valid_release(
-                        raw_title, request_from, search_string, season, None,
-                    )
-                    if not season_only_valid:
+                    if request_is_sonarr and season is not None and episode is not None:
+                        season_only_valid, _ = shared_state.is_valid_release(
+                            raw_title, request_from, search_string, season, None,
+                        )
+                        if not season_only_valid:
+                            continue
+                    elif not _renamed_candidate(raw_title):
                         continue
 
             href = title_link.get("href", "").strip()
@@ -1085,6 +1154,7 @@ def _parse_results(shared_state,
                 continue
 
             require_episode_verification = False
+            renamed_title = None
             if search_string is not None:
                 valid, reject_reason = shared_state.is_valid_release(
                     raw_title, request_from, search_string, season, episode,
@@ -1101,6 +1171,8 @@ def _parse_results(shared_state,
                         if valid_season_only:
                             require_episode_verification = True
                     if not require_episode_verification:
+                        renamed_title = _renamed_candidate(raw_title)
+                    if not require_episode_verification and not renamed_title:
                         log_event("release_filtered", source="zt",
                                   title=raw_title, reason=reject_reason,
                                   requester=request_from, search=search_string)
@@ -1184,6 +1256,20 @@ def _parse_results(shared_state,
                         detail_original_title
                     )
 
+            renamed_year = ""
+            if renamed_title:
+                reference = get_reference_identity(shared_state, imdb_id)
+                renamed_year = str(reference.get("year") or "")
+                if (
+                    renamed_year not in {str(detail_year), str(detail_filename_year)}
+                    or not renamed_year
+                    or not _same_director(detail_identity.get("director"), reference.get("director"))
+                ):
+                    log_event("release_filtered", source="zt", title=raw_title,
+                              reason=f"year or director do not confirm {renamed_title!r}",
+                              requester=request_from, search=search_string)
+                    continue
+
             available_episode_numbers = set(detail_available_episodes)
             for entry in detail_download_entries:
                 available_episode_numbers.update(entry.get("episodes", ()))
@@ -1262,6 +1348,15 @@ def _parse_results(shared_state,
                 detail_quality_tokens,
             )
             debug(f"{hostname.upper()} quality={quality}, language={language}, tokens={detail_quality_tokens}", source="zt")
+            if not request_is_sonarr:
+                from_filename = _quality_from_filename(
+                    detail_identity.get("filename"), [quality, *detail_quality_tokens],
+                )
+                if from_filename:
+                    # La langue annoncée par la carte doit rester dans le titre.
+                    detail_quality_tokens = (
+                        list(detail_quality_tokens) or _tokenize_title(quality)
+                    ) + from_filename
             title_source = title or listing_title or ""
             final_title_base = _build_final_title(
                 title_source,
@@ -1338,6 +1433,8 @@ def _parse_results(shared_state,
                     (release_year, alternate_year),
                 )
 
+            if renamed_title:
+                _ajouter_variante(renamed_title, renamed_year)
             if alternate_year:
                 _ajouter_variante(title_source, alternate_year)
             if annee_corroboree:
