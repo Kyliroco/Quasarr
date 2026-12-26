@@ -51,6 +51,8 @@ _HOST_NAMES = {
 }
 # Échec posé par Quasarr. Les blocages manuels et erreurs d'import sont ignorés.
 _DEAD_MESSAGE = re.compile(r'^Offline / no links found .* - "(https?://[^"]+)"')
+RAPIDGATOR_REMOVED = "rapidgator file removed"
+TURBOBIT_REMOVED = "turbobit file removed"
 _DEAD_SIGNATURES = (
     "file not found", "no such file", "the file was removed",
     "this file has been deleted", "error 404", "page not found",
@@ -71,7 +73,7 @@ def is_definitely_dead(alive_info):
     if alive_info.get("status_code") in (404, 410):
         return True
     note = alive_info.get("note") or ""
-    if note == "turbobit dont find":
+    if note in ("turbobit dont find", TURBOBIT_REMOVED, RAPIDGATOR_REMOVED):
         return True
     return any(f"'{signature}'" in note for signature in _DEAD_SIGNATURES)
 
